@@ -13,8 +13,8 @@ android {
         applicationId = "com.mysh.turkish"
         minSdk = 24
         targetSdk = 36
-        versionCode = 19
-        versionName = "1.2.9"
+        versionCode = 30
+        versionName = "1.3.0"
     }
 
     buildTypes {
