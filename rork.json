@@ -1,0 +1,18 @@
+{
+  "$schema": "https://rork.com/schema/rork.json",
+  "apps": [
+    {
+      "name": "SAMR TV",
+      "path": "android-tv",
+      "framework": "kotlin"
+    },
+    {
+      "name": "SAMR TV API",
+      "path": "samr-api",
+      "framework": "web",
+      "settings": {
+        "kind": "server-only"
+      }
+    }
+  ]
+}
