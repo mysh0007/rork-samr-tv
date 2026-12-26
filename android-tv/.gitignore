@@ -36,3 +36,8 @@ local.properties
 .env
 rork-eslint.config.js
 app/src/main/java/**/Config.kt
+
+# Release signing keys — never commit
+*.jks
+*.keystore
+release-keystore-base64.txt

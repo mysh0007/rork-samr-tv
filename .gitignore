@@ -3,3 +3,8 @@ node_modules
 .expo
 .rork
 exports/
+
+# Release signing keys — never commit
+*.jks
+*.keystore
+release-keystore-base64.txt
