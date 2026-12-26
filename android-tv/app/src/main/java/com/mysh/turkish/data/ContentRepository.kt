@@ -806,7 +806,9 @@ class ContentRepository(private val context: Context) {
         if (isDirectMedia(embedUrl)) return StreamServer(name, embedUrl, "HD", mediaHeaders(embedUrl))
         // A host iframe (e.g. ukrcdn from the relay) is resolved directly, with the site as Referer.
         Uri.parse(embedUrl).host?.let { h ->
-            if (!isMirrorHost(h)) return cache(embedUrl, resolveHost(name, embedUrl, "$base/"))
+            val path = Uri.parse(embedUrl).encodedPath.orEmpty()
+            val isSiteEmbed = Regex("""^/embed/\d+/\d+/\d+/?$""").matches(path)
+            if (!isMirrorHost(h) && !isSiteEmbed) return cache(embedUrl, resolveHost(name, embedUrl, "$base/"))
         }
 
         val embed = try {
@@ -820,12 +822,19 @@ class ContentRepository(private val context: Context) {
         }
 
         val doc = Jsoup.parse(embed.body, embed.finalUrl)
-        val hostUrl = (doc.selectFirst(".Video iframe[src]") ?: doc.select("iframe[src], iframe[data-src]")
-            .firstOrNull { f -> !isAdHost(f.attr("src").ifBlank { f.attr("data-src") }) })
-            ?.let { abs(it.attr("src").ifBlank { it.attr("data-src") }) }
-            ?: throw StageFailure("hostIframe", embed.code, embedUrl, "no host iframe in embed")
+        val iframeElement = (doc.selectFirst(".Video iframe[src], .Video iframe[data-src]")
+            ?: doc.select("iframe[src], iframe[data-src]").firstOrNull { f ->
+                val src = f.attr("src").ifBlank { f.attr("data-src") }
+                src.isNotBlank() && !isAdHost(src)
+            })
+        val iframeRaw = iframeElement?.attr("src").ifNullOrBlank { iframeElement?.attr("data-src") }
+        val hostUrl = iframeRaw?.let { resolveRelativeUrl(it, embed.finalUrl) }
+            ?: throw StageFailure(
+                "hostIframe", embed.code, embedUrl,
+                "no host iframe in embed; iframeSrc=${iframeRaw.orEmpty()}; html=${debugHtml(embed.body)}",
+            )
 
-        val server = resolveHost(name, hostUrl, embedBaseOf(embedUrl))
+        val server = resolveHost(name, hostUrl, embed.finalUrl)
         return cache(embedUrl, server)
     }
 
@@ -836,8 +845,17 @@ class ContentRepository(private val context: Context) {
 
     private fun embedBaseOf(embedUrl: String): String = originOf(embedUrl)?.let { "$it/" } ?: "$base/"
 
-    /** Host page → regex → P.A.C.K.E.R → playback API → hidden WebView (10s). */
-    private fun resolveHost(name: String, hostUrl: String, embedReferer: String): StreamServer {
+    /** Host page → regex/packer/API → nested iframe → hidden WebView (10s). */
+    private fun resolveHost(
+        name: String,
+        hostUrl: String,
+        embedReferer: String,
+        depth: Int = 0,
+        visited: MutableSet<String> = linkedSetOf(),
+    ): StreamServer {
+        if (depth > 4 || !visited.add(hostUrl)) {
+            throw StageFailure("streamExtract", null, hostUrl, "iframe depth/loop limit; iframeSrc=$hostUrl")
+        }
         val host = try {
             get(hostUrl, embedReferer)
         } catch (e: Exception) {
@@ -861,23 +879,44 @@ class ContentRepository(private val context: Context) {
                 }
                 if (media != null) return StreamServer(name, media, "HD", mediaHeaders(hostUrl))
             }
+
+            val doc = Jsoup.parse(html, host.finalUrl)
+            val nested = doc.select("iframe[src], iframe[data-src]").firstOrNull { frame ->
+                val src = frame.attr("src").ifBlank { frame.attr("data-src") }
+                src.isNotBlank() && src != "about:blank" && !isAdHost(src)
+            }
+            val nestedRaw = nested?.attr("src").ifNullOrBlank { nested?.attr("data-src") }
+            val nestedUrl = nestedRaw?.let { resolveRelativeUrl(it, host.finalUrl) }
+            if (nestedUrl != null && nestedUrl != host.finalUrl) {
+                runCatching { resolveHost(name, nestedUrl, host.finalUrl, depth + 1, visited) }
+                    .getOrNull()?.let { return it }
+            }
         }
         captureViaHiddenWebView(hostUrl, embedReferer)?.let { return it.copy(name = name) }
-        throw StageFailure("streamExtract", host.code, hostUrl, "no media url on host page")
+        val html = host.body
+        val doc = Jsoup.parse(html, host.finalUrl)
+        val iframeSrc = doc.select("iframe[src], iframe[data-src]").firstOrNull { frame ->
+            val src = frame.attr("src").ifBlank { frame.attr("data-src") }
+            src.isNotBlank() && !isAdHost(src)
+        }?.let { it.attr("src").ifBlank { it.attr("data-src") } }
+            ?.let { resolveRelativeUrl(it, host.finalUrl) }.orEmpty()
+        throw StageFailure(
+            "streamExtract", host.code, host.finalUrl,
+            "no media url on host page; iframeSrc=$iframeSrc; html=${debugHtml(html)}",
+        )
     }
 
     private fun playbackApiUrl(html: String, hostUrl: String): String? {
         val raw = Regex("""fetch\(\s*["']([^"']+)["']""").findAll(html)
             .map { it.groupValues[1].replace("\\/", "/") }
             .firstOrNull { it.contains("/api/") || it.contains("playback") }
+            ?: Regex("""\.open\(\s*["'][A-Z]+["']\s*,\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .findAll(html).map { it.groupValues[1].replace("\\/", "/") }
+                .firstOrNull { it.contains("/api/") || it.contains("playback") }
             ?: Regex("""["']((?:https?:)?[^"'\s]*/api/[^"'\s]*playback[^"'\s]*)["']""").find(html)
                 ?.groupValues?.get(1)?.replace("\\/", "/")
             ?: return null
-        return when {
-            raw.startsWith("http") -> raw
-            raw.startsWith("//") -> "https:$raw"
-            else -> (originOf(hostUrl) ?: return null) + "/" + raw.trimStart('/')
-        }
+        return resolveRelativeUrl(raw, hostUrl)
     }
 
     private fun parsePlaybackJson(body: String): String? {
@@ -891,11 +930,38 @@ class ContentRepository(private val context: Context) {
         return findMediaUrlInHtml(body)
     }
 
-    /** Media requests carry Referer/Origin of the host page's domain. */
+    /** Media requests carry the player page's Referer/Origin and cookies from the extraction session. */
     private fun mediaHeaders(hostUrl: String): Map<String, String> {
-        val origin = originOf(hostUrl) ?: return mapOf("User-Agent" to Api.USER_AGENT)
-        return mapOf("User-Agent" to Api.USER_AGENT, "Referer" to "$origin/", "Origin" to origin)
+        val origin = originOf(hostUrl)
+        val headers = linkedMapOf("User-Agent" to Api.USER_AGENT, "Referer" to hostUrl)
+        if (origin != null) headers["Origin"] = origin
+        hostUrl.toHttpUrlOrNull()?.let { url ->
+            MemoryCookieJar.loadForRequest(url).takeIf { it.isNotEmpty() }
+                ?.joinToString("; ") { "${it.name}=${it.value}" }
+                ?.let { headers["Cookie"] = it }
+        }
+        return headers
     }
+
+    private fun resolveRelativeUrl(raw: String, baseUrl: String): String? {
+        val value = raw.trim().replace("\\/", "/")
+        if (value.isEmpty() || value == "about:blank" || value.startsWith("javascript:", true)) return null
+        val base = baseUrl.toHttpUrlOrNull() ?: return null
+        return base.resolve(value)?.toString()
+    }
+
+    private fun debugHtml(html: String): String {
+        val normalized = html
+            .replace(Regex("(?is)<style\\b.*?</style>"), " ")
+            .replace(Regex("(?i)([?&](?:token|key|sig|signature|auth|expires|g)=)[^&\\s\"'<>]+"), "$1[redacted]")
+            .replace(Regex("\\s+"), " ")
+        val marker = Regex("(?i)(<iframe\\b|fetch\\s*\\(|XMLHttpRequest|eval\\s*\\(|<video\\b|<source\\b|m3u8)")
+            .find(normalized)?.range?.first ?: 0
+        val start = (marker - 120).coerceAtLeast(0)
+        return normalized.substring(start, (start + 600).coerceAtMost(normalized.length))
+    }
+
+    private fun String?.ifNullOrBlank(fallback: () -> String?): String? = this?.takeIf { it.isNotBlank() } ?: fallback()
 
     private fun isDirectMedia(url: String): Boolean {
         val lower = url.lowercase().substringBefore('?')
