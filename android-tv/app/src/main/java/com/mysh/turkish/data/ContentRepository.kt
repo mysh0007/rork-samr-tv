@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -17,7 +18,6 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import android.webkit.CookieManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -491,13 +491,26 @@ class ContentRepository(private val context: Context) {
     private fun hasServers(doc: Document): Boolean =
         doc.select("li.server_nth, .server_nth, #iframe_player").isNotEmpty()
 
-    private fun sameUrl(a: String?, b: String?): Boolean =
-        a != null && b != null && a.trimEnd('/').equals(b.trimEnd('/'), ignoreCase = true)
+    private fun epPath(url: String?): String? = url?.let {
+        runCatching {
+            Uri.parse(it).encodedPath?.trimEnd('/')?.removeSuffix("/see")?.ifBlank { "/" }
+        }.getOrNull()
+    }
+
+    private fun extractPostId(doc: Document, html: String): String? {
+        fun digits(s: String?) = s?.trim()?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+        return Regex("""postid-(\d+)""").find(doc.body()?.className().orEmpty())?.groupValues?.get(1)
+            ?: Regex("""postid-(\d+)""").find(html)?.groupValues?.get(1)
+            ?: digits(doc.selectFirst("[data-post]")?.attr("data-post"))
+            ?: digits(doc.selectFirst("input#comment_post_ID[value]")?.attr("value"))
+            ?: Regex("""[?&]p=(\d+)""").find(doc.selectFirst("link[rel=shortlink]")?.attr("href").orEmpty())?.groupValues?.get(1)
+    }
 
     /**
      * Layer 1: GET /see/ (Referer = episode) → servers, or submit any gate form.
      * Layer 2: postId from the episode page → embed/{1..3}/{postId}/2/ directly.
-     * Layer 3: hidden WebView on /see/ (10s) for JS-only gates; cookies synced back.
+     * Layer 3: Rork relay (fallback when this network gets no player).
+     * Layer 4: hidden WebView on effectivePageUrl (16s) for JS-only gates; cookies synced back.
      * Then embed → host iframe → playback API / packer / regex → m3u8. Cached 5 minutes.
      */
     fun streams(episodeId: String, referer: String? = null): EpisodeStream {
@@ -516,6 +529,12 @@ class ContentRepository(private val context: Context) {
         } catch (e: Exception) {
             diag.steps += "see:${e.javaClass.simpleName}"; null
         }
+
+        // Re-anchor subsequent requests and Referer to the final redirected host (e.g. 3isko.com).
+        val effectivePageUrl = see?.finalUrl?.takeIf { it.startsWith("http") } ?: watchUrl
+        val effectiveOrigin = originOf(effectivePageUrl)?.let { "$it/" } ?: "${base.trimEnd('/')}/"
+        var embedReferer = effectivePageUrl
+
         if (see != null) {
             lastHttp = see.code
             diag.finalUrl = see.finalUrl
@@ -524,37 +543,58 @@ class ContentRepository(private val context: Context) {
             if (see.hops.isNotEmpty()) diag.steps += "redir[${see.hops.joinToString("→")}]"
             diag.steps += pageSummary(see.body)
             if (see.code in 200..299) {
-                collectEmbeds(Jsoup.parse(see.body, see.finalUrl), see.body, embeds)
+                serversPageUrl = see.finalUrl
+                collectEmbeds(Jsoup.parse(see.body, see.finalUrl), see.body, embeds, see.finalUrl)
                 if (embeds.isEmpty()) {
-                    solveGates(see, watchUrl, diag)?.let { page ->
+                    solveGates(see, effectivePageUrl, diag)?.let { page ->
                         lastHttp = page.code
                         serversPageUrl = page.finalUrl
-                        collectEmbeds(Jsoup.parse(page.body, page.finalUrl), page.body, embeds)
+                        embedReferer = page.finalUrl
+                        collectEmbeds(Jsoup.parse(page.body, page.finalUrl), page.body, embeds, page.finalUrl)
                     }
                 }
             }
         }
         // ── Layer 2 ──
-        if (embeds.isEmpty()) directEmbedsByPostId(epUrl, watchUrl, see, diag, embeds)
+        if (embeds.isEmpty()) {
+            directEmbedsByPostId(epUrl, effectiveOrigin, see, diag, embeds)?.let { ref ->
+                embedReferer = ref
+                serversPageUrl = ref
+            }
+        }
         // ── Layer 3: Rork relay (Cloudflare reads the episode when this network gets no player) ──
-        if (embeds.isEmpty()) relayServers(epUrl, diag, embeds)
+        if (embeds.isEmpty()) {
+            val relayPageUrl = if (see != null && see.code in 200..299 && see.finalUrl.startsWith("http")) {
+                val u = see.finalUrl
+                if (u.contains("?") || u.contains("#")) u else "${u.trimEnd('/').removeSuffix("/see")}/"
+            } else {
+                epUrl
+            }
+            relayServers(relayPageUrl, effectiveOrigin, diag, embeds)
+        }
         // ── Layer 4 ──
         if (embeds.isEmpty()) {
             diag.steps += "webview"
-            val cap = runHiddenWebView(watchUrl, epUrl, watchMode = true)
+            val wvRef = if (see != null && see.code in 200..299) effectiveOrigin else epUrl
+            val cap = runHiddenWebView(effectivePageUrl, wvRef, watchMode = true)
             if (cap != null) {
                 cap.finalUrl?.let { diag.finalUrl = it }
-                cap.media?.let { direct = StreamServer("سيرفر مباشر", it, "HD", mediaHeaders(cap.finalUrl ?: watchUrl)) }
+                cap.media?.let { direct = StreamServer("سيرفر مباشر", it, "HD", mediaHeaders(cap.finalUrl ?: effectivePageUrl)) }
                 cap.html?.let { h ->
+                    val capUrl = cap.finalUrl ?: effectivePageUrl
                     titleOf(h)?.let { diag.title = it }
-                    collectEmbeds(Jsoup.parse(h, cap.finalUrl ?: watchUrl), h, embeds)
+                    collectEmbeds(Jsoup.parse(h, capUrl), h, embeds, capUrl)
+                    if (embeds.isNotEmpty()) {
+                        embedReferer = capUrl
+                        serversPageUrl = capUrl
+                    }
                 }
                 diag.steps += "wv:${if (cap.media != null) "media" else if (embeds.isNotEmpty()) "servers" else "none"}@${cap.finalUrl?.let { Uri.parse(it).host } ?: "-"}${cap.note?.let { "($it)" } ?: ""}"
             } else diag.steps += "wv:timeout"
         }
         if (embeds.isEmpty() && direct == null) {
             Reporter.playbackError(
-                "watchUrl", lastHttp, diag.finalUrl ?: watchUrl,
+                "watchUrl", lastHttp, diag.finalUrl ?: effectivePageUrl,
                 "no servers found (form/gate/postId/webview) | ${diag.text()}",
                 episodeUrl = epUrl,
             )
@@ -569,7 +609,7 @@ class ContentRepository(private val context: Context) {
         if (servers.isEmpty()) {
             for ((i, e) in entries.withIndex()) {
                 try {
-                    servers.add(resolveEmbed(e.key, e.value, watchUrl))
+                    servers.add(resolveEmbed(e.key, e.value, embedReferer))
                     firstIdx = i
                     break
                 } catch (f: StageFailure) {
@@ -581,7 +621,7 @@ class ContentRepository(private val context: Context) {
         }
         if (servers.isNotEmpty()) {
             entries.drop(firstIdx + 1).forEach { e ->
-                servers.add(StreamServer(e.key, e.value, "HD", mapOf(PENDING_HEADER to watchUrl)))
+                servers.add(StreamServer(e.key, e.value, "HD", mapOf(PENDING_HEADER to embedReferer)))
             }
         } else {
             val f = lastFailure ?: StageFailure("embedUrl", null, null, "no embeds resolved")
@@ -602,10 +642,19 @@ class ContentRepository(private val context: Context) {
         return result
     }
 
-    /** Forms that are never a gate: search, login, comments. */
+    /** Forms that are never a gate: search, login, comments, or template-cloned forms. */
     private fun findGateForm(doc: Document): Element? = doc.select("form").firstOrNull { f ->
-        fun excluded(e: Element) = e.hasClass("search-form") || e.id() == "theme3sk_login_user" || e.id() == "commentform"
-        !excluded(f) && f.parents().none { excluded(it) } &&
+        fun excluded(e: Element) =
+            e.hasClass("search-form") ||
+                e.hasClass("search-sheet__field") ||
+                e.hasClass("comment-compose") ||
+                e.hasClass("reply-form") ||
+                e.id() == "theme3sk_login_user" ||
+                e.id() == "theme3sk-comment-form" ||
+                e.id() == "commentform"
+        !excluded(f) &&
+            f.parents().none { excluded(it) || it.tagName().equals("template", ignoreCase = true) } &&
+            !f.attr("action").contains("admin-ajax.php", ignoreCase = true) &&
             f.selectFirst("input[name=s], input[type=search], input[type=password], textarea[name=comment]") == null &&
             f.select("input[name]").isNotEmpty()
     }
@@ -621,11 +670,13 @@ class ContentRepository(private val context: Context) {
                 val news = Regex("""myInput\.value\s*=\s*["']([^"']+)["']""").find(page.body)?.groupValues?.get(1)
                 if (!myUrl.isNullOrBlank() && !news.isNullOrBlank()) {
                     val dUrl = Regex("""var\s+mydUrl\s*=\s*["']([^"']*)["']""").find(page.body)?.groupValues?.get(1).orEmpty()
+                    val target = resolveRelativeUrl(myUrl, page.finalUrl) ?: abs(myUrl) ?: myUrl
                     diag.steps += "gateJs"
-                    post(abs(myUrl) ?: myUrl, mapOf("news" to news, "u" to dUrl, "submit" to "submit"), page.finalUrl)
+                    post(target, mapOf("news" to news, "u" to dUrl, "submit" to "submit"), page.finalUrl)
                 } else {
                     val form = findGateForm(doc) ?: run { diag.steps += "noForm${if (step > 0) "@${step + 1}" else ""}"; return null }
-                    val action = abs(form.attr("action").ifBlank { page.finalUrl }) ?: page.finalUrl
+                    val rawAction = form.attr("action").ifBlank { page.finalUrl }
+                    val action = resolveRelativeUrl(rawAction, page.finalUrl) ?: abs(rawAction) ?: page.finalUrl
                     val fields = LinkedHashMap<String, String>()
                     form.select("input[name], button[name], textarea[name], select[name]").forEach { el ->
                         val type = el.attr("type").lowercase()
@@ -660,59 +711,94 @@ class ContentRepository(private val context: Context) {
         return page.takeIf { hasServers(Jsoup.parse(it.body)) }
     }
 
-    /** Layer 2: postId → ${embedBase}embed/{1,2,3}/{postId}/2/ with Referer = watchUrl. */
+    /** Layer 2: postId → ${embedBase}embed/{1,2,3}/{postId}/2/ with Referer = page.finalUrl. */
     private fun directEmbedsByPostId(
         epUrl: String,
-        watchUrl: String,
+        effectiveOrigin: String,
         see: HttpResult?,
         diag: Diag,
         out: LinkedHashMap<String, String>,
-    ) {
-        val page = if (see != null && see.code in 200..299 && sameUrl(see.finalUrl, epUrl)) see
-        else runCatching { get(epUrl, "$base/") }.getOrNull()
-        diag.steps += "ep:${page?.code ?: 0}"
-        if (page == null || page.code !in 200..299) return
-        val doc = Jsoup.parse(page.body, page.finalUrl)
-        collectEmbeds(doc, page.body, out)
-        if (out.isNotEmpty()) return
-        fun digits(s: String?) = s?.trim()?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-        val postId = Regex("""postid-(\d+)""").find(doc.body()?.className().orEmpty())?.groupValues?.get(1)
-            ?: Regex("""postid-(\d+)""").find(page.body)?.groupValues?.get(1)
-            ?: digits(doc.selectFirst("[data-post]")?.attr("data-post"))
-            ?: digits(doc.selectFirst("input#comment_post_ID[value]")?.attr("value"))
-            ?: Regex("""[?&]p=(\d+)""").find(doc.selectFirst("link[rel=shortlink]")?.attr("href").orEmpty())?.groupValues?.get(1)
-        diag.postId = postId
-        if (diag.title == null) diag.title = titleOf(page.body)
-        if (postId == null) { diag.steps += "postId:none"; return }
-        val embedBase = embedBaseFrom(page.body)
-        for (n in 1..3) {
-            val url = "${embedBase}embed/$n/$postId/2/"
-            val r = runCatching { get(url, watchUrl) }.getOrNull()
-            if (r == null || r.code !in 200..299) { diag.steps += "embed$n:${r?.code ?: 0}"; continue }
-            val d = Jsoup.parse(r.body, r.finalUrl)
-            val hasHost = d.select("iframe").any { f -> f.attr("src").ifBlank { f.attr("data-src") }.trim().let { it.isNotEmpty() && it != "about:blank" } }
-            val ifr = d.select("iframe").size
-            diag.steps += "embed$n:${r.code}/${r.body.length}b/if$ifr${if (hasHost) "+" else ""}"
-            if (hasHost || findMediaUrlInHtml(r.body) != null) {
-                out[uniqueName(out, "سيرفر $n")] = url
+    ): String? {
+        val sameEpPage = see != null && see.code in 200..299 &&
+            !epPath(see.finalUrl).isNullOrBlank() &&
+            epPath(see.finalUrl).equals(epPath(epUrl), ignoreCase = true)
+        val initialPage = if (sameEpPage) see else runCatching { get(epUrl, effectiveOrigin) }.getOrNull()
+        diag.steps += if (sameEpPage) "ep:reuse" else "ep:${initialPage?.code ?: 0}"
+        if (initialPage == null || initialPage.code !in 200..299) return null
+
+        var page: HttpResult = initialPage
+        var pageDoc = Jsoup.parse(page.body, page.finalUrl)
+        if (!sameEpPage) {
+            collectEmbeds(pageDoc, page.body, out, page.finalUrl)
+            if (out.isNotEmpty()) {
+                diag.finalUrl = page.finalUrl
+                return page.finalUrl
             }
         }
+
+        var postId = extractPostId(pageDoc, page.body)
+        if (postId == null && sameEpPage && page.finalUrl.trimEnd('/').endsWith("/see", ignoreCase = true)) {
+            val epFetch = runCatching { get(epUrl, effectiveOrigin) }.getOrNull()
+            diag.steps += "ep:${epFetch?.code ?: 0}"
+            if (epFetch != null && epFetch.code in 200..299) {
+                page = epFetch
+                pageDoc = Jsoup.parse(epFetch.body, epFetch.finalUrl)
+                collectEmbeds(pageDoc, epFetch.body, out, epFetch.finalUrl)
+                if (out.isNotEmpty()) {
+                    diag.finalUrl = epFetch.finalUrl
+                    return epFetch.finalUrl
+                }
+                postId = extractPostId(pageDoc, epFetch.body)
+            }
+        }
+
+        diag.finalUrl = page.finalUrl
+        diag.postId = postId
+        if (diag.title == null) diag.title = titleOf(page.body)
+        if (postId == null) { diag.steps += "postId:none"; return null }
+
+        val embedBase = embedBaseFrom(page.body, page.finalUrl)
+        val embedReferer = page.finalUrl
+        var added = 0
+        for (n in 1..3) {
+            val url = "${embedBase}embed/$n/$postId/2/"
+            val r = runCatching { get(url, embedReferer) }.getOrNull()
+            if (r == null || r.code !in 200..299) { diag.steps += "embed$n:${r?.code ?: 0}"; continue }
+            val d = Jsoup.parse(r.body, r.finalUrl)
+            val hasHost = d.select("iframe").any { f ->
+                listOf(f.attr("src"), f.attr("data-src"))
+                    .firstOrNull { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) } != null
+            }
+            val ifr = d.select("iframe").size
+            val hasErrorMsg = d.selectFirst(".error_msg") != null
+            val isHotlinkErr = hasErrorMsg && !hasHost
+            diag.steps += "embed$n:${r.code}/${r.body.length}c/if$ifr${if (hasErrorMsg) "E" else ""}${if (hasHost) "+" else ""}"
+            if (!isHotlinkErr && (hasHost || findMediaUrlInHtml(r.body) != null)) {
+                out[uniqueName(out, "سيرفر $n")] = url
+                added++
+            }
+        }
+        return if (added > 0) embedReferer else null
     }
 
-    /** Short page fingerprint for the report: size, forms, gate form, player markers. */
+    /** Short page fingerprint for the report: size, real forms, server markers, gate form. */
     private fun pageSummary(html: String): String {
-        val forms = Regex("""<form\b""", RegexOption.IGNORE_CASE).findAll(html).count()
-        val gate = Regex("""<form[^>]+action=["'][^"']+\.php""", RegexOption.IGNORE_CASE).containsMatchIn(html)
+        val withoutTemplates = html.replace(Regex("(?is)<template\\b.*?</template>"), "")
+        val forms = Regex("""<form\b""", RegexOption.IGNORE_CASE).findAll(withoutTemplates).count()
+        val gate = Regex("""<form[^>]+action=["'][^"']+\.php""", RegexOption.IGNORE_CASE)
+            .findAll(withoutTemplates)
+            .any { !it.value.contains("admin-ajax.php", ignoreCase = true) }
+        val srv = Regex("""server_nth|iframe_player""", RegexOption.IGNORE_CASE).containsMatchIn(html)
         val btn = html.contains("single-watch-btn")
         val cf = html.contains("cf-chl") || html.contains("Just a moment")
-        return "pg[${html.length}b,f$forms${if (gate) ",gate" else ""}${if (btn) ",btn" else ""}${if (cf) ",cf" else ""}]"
+        return "pg[${html.length}b,f$forms${if (srv) ",srv" else ",noSrv"}${if (gate) ",gate" else ""}${if (btn) ",btn" else ""}${if (cf) ",cf" else ""}]"
     }
 
     /** Layer 3: asks the Rork relay for the host iframes (ukrcdn…) of this episode. */
-    private fun relayServers(epUrl: String, diag: Diag, out: LinkedHashMap<String, String>) {
+    private fun relayServers(pageUrl: String, siteBase: String, diag: Diag, out: LinkedHashMap<String, String>) {
         val url = Api.RELAY.toHttpUrlOrNull()?.newBuilder()
-            ?.addQueryParameter("url", epUrl)
-            ?.addQueryParameter("base", "$base/")
+            ?.addQueryParameter("url", pageUrl)
+            ?.addQueryParameter("base", siteBase)
             ?.build() ?: return
         val req = Request.Builder().url(url).header("User-Agent", Api.USER_AGENT).header("Accept", "application/json").build()
         val body = try {
@@ -759,24 +845,32 @@ class ContentRepository(private val context: Context) {
         }
     }
 
-    /** li.server_nth + cl_theme.embed → /embed/<nume>/<post>/<2 tv | 1 movie>/ */
-    /** cl_theme {"embed": "..."} or the active domain. */
-    private fun embedBaseFrom(html: String): String =
+    /** cl_theme {"embed": "..."} or the origin of the redirected page. */
+    private fun embedBaseFrom(html: String, fallbackUrl: String = base): String =
         Regex(""""embed"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
             ?.replace("\\/", "/")?.let { if (it.endsWith("/")) it else "$it/" }
+            ?: originOf(fallbackUrl)?.let { "$it/" }
             ?: "${base.trimEnd('/')}/"
 
-    private fun collectEmbeds(doc: Document, html: String, out: LinkedHashMap<String, String>) {
-        val embedBase = embedBaseFrom(html)
+    /** .server_nth + cl_theme.embed → /embed/<nume>/<post>/<2 tv | 1 movie>/ */
+    private fun collectEmbeds(
+        doc: Document,
+        html: String,
+        out: LinkedHashMap<String, String>,
+        fallbackUrl: String = base,
+    ) {
+        val embedBase = embedBaseFrom(html, fallbackUrl)
 
         doc.select("li.server_nth, .server_nth, .serversList li").forEachIndexed { idx, el ->
             val name = el.selectFirst(".server_name")?.text()?.trim()?.ifBlank { null }
                 ?: el.text().trim().ifBlank { "سيرفر ${idx + 1}" }
             val direct = el.attr("data-embed").ifBlank { el.attr("data-url") }.ifBlank { el.attr("data-src") }
-            val url = if (direct.isNotBlank()) abs(direct) else {
-                val nume = el.attr("data-nume")
-                val post = el.attr("data-post")
-                val type = el.attr("data-type")
+            val url = if (direct.isNotBlank()) {
+                resolveRelativeUrl(direct, fallbackUrl) ?: abs(direct)
+            } else {
+                val nume = el.attr("data-nume").trim()
+                val post = el.attr("data-post").trim()
+                val type = el.attr("data-type").trim()
                 if (nume.isNotBlank() && post.isNotBlank()) {
                     "${embedBase}embed/$nume/$post/${if (type == "tv" || type.isBlank()) "2" else "1"}/"
                 } else null
@@ -785,7 +879,10 @@ class ContentRepository(private val context: Context) {
         }
         if (out.isEmpty()) {
             doc.select("#iframe_player, .frame-container iframe").forEach { f ->
-                val src = abs(f.attr("data-serv").ifBlank { f.attr("src") }.ifBlank { f.attr("data-src") })
+                val rawSrc = listOf(f.attr("data-serv"), f.attr("src"), f.attr("data-src"))
+                    .firstOrNull { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) }
+                    .orEmpty()
+                val src = if (rawSrc.isNotBlank()) resolveRelativeUrl(rawSrc, fallbackUrl) ?: abs(rawSrc) else null
                 if (src != null && src.startsWith("http") && !out.containsValue(src)) {
                     out[uniqueName(out, "سيرفر ${out.size + 1}")] = src
                 }
@@ -804,11 +901,14 @@ class ContentRepository(private val context: Context) {
     private fun resolveEmbed(name: String, embedUrl: String, watchUrl: String): StreamServer {
         embedCache.fresh(embedUrl)?.let { return it.copy(name = name) }
         if (isDirectMedia(embedUrl)) return StreamServer(name, embedUrl, "HD", mediaHeaders(embedUrl))
-        // A host iframe (e.g. ukrcdn from the relay) is resolved directly, with the site as Referer.
+        // A host iframe (e.g. ukrcdn from the relay) is resolved directly, with the redirected site as Referer.
         Uri.parse(embedUrl).host?.let { h ->
             val path = Uri.parse(embedUrl).encodedPath.orEmpty()
             val isSiteEmbed = Regex("""^/embed/\d+/\d+/\d+/?$""").matches(path)
-            if (!isMirrorHost(h) && !isSiteEmbed) return cache(embedUrl, resolveHost(name, embedUrl, "$base/"))
+            if (!isMirrorHost(h) && !isSiteEmbed) {
+                val siteRef = originOf(watchUrl)?.let { "$it/" } ?: "${base.trimEnd('/')}/"
+                return cache(embedUrl, resolveHost(name, embedUrl, siteRef))
+            }
         }
 
         val embed = try {
@@ -824,15 +924,24 @@ class ContentRepository(private val context: Context) {
         val doc = Jsoup.parse(embed.body, embed.finalUrl)
         val iframeElement = (doc.selectFirst(".Video iframe[src], .Video iframe[data-src]")
             ?: doc.select("iframe[src], iframe[data-src]").firstOrNull { f ->
-                val src = f.attr("src").ifBlank { f.attr("data-src") }
+                val src = listOf(f.attr("src"), f.attr("data-src"))
+                    .firstOrNull { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) }
+                    .orEmpty()
                 src.isNotBlank() && !isAdHost(src)
             })
-        val iframeRaw = iframeElement?.attr("src").ifNullOrBlank { iframeElement?.attr("data-src") }
+        val iframeRaw = iframeElement?.let { f ->
+            listOf(f.attr("src"), f.attr("data-src"))
+                .firstOrNull { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) }
+        }
         val hostUrl = iframeRaw?.let { resolveRelativeUrl(it, embed.finalUrl) }
-            ?: throw StageFailure(
-                "hostIframe", embed.code, embedUrl,
-                "no host iframe in embed; iframeSrc=${iframeRaw.orEmpty()}; html=${debugHtml(embed.body)}",
-            )
+            ?: run {
+                val reason = if (doc.selectFirst(".error_msg") != null) {
+                    "embed error_msg (hotlink/referer); ref=$watchUrl"
+                } else {
+                    "no host iframe in embed; iframeSrc=${iframeRaw.orEmpty()}"
+                }
+                throw StageFailure("hostIframe", embed.code, embedUrl, "$reason; html=${debugHtml(embed.body)}")
+            }
 
         val server = resolveHost(name, hostUrl, embed.finalUrl)
         return cache(embedUrl, server)
@@ -1040,8 +1149,8 @@ class ContentRepository(private val context: Context) {
     }
 
     /**
-     * Hidden WebView, 10s cap, ads blocked, no popups. Host mode stays on the host and
-     * returns media; watch mode follows gate redirects and also returns the servers HTML.
+     * Hidden WebView, 10s cap (16s watch mode), ads blocked, no popups. Host mode stays on
+     * the host and returns media; watch mode follows gate redirects and returns servers HTML.
      */
     @SuppressLint("SetJavaScriptEnabled")
     private fun runHiddenWebView(pageUrl: String, referer: String, watchMode: Boolean): WebCapture? {
@@ -1059,11 +1168,10 @@ class ContentRepository(private val context: Context) {
             if (captured.compareAndSet(null, url)) latch.countDown()
         }
 
-        // Watch mode: return the servers page once it appears; on the episode page press
-        // «مشاهدة الحلقة» (the gate form) once, like a viewer would.
+        // Watch mode: return the servers page once it appears; exclude comment/login/admin-ajax forms.
         val serversProbe = if (watchMode) {
             "try { if (document.querySelector('li.server_nth,.server_nth,#iframe_player,.Video iframe[src]:not([src=\"\"])')) return 'HTML:' + location.href + '\\n' + document.documentElement.outerHTML; } catch(e){}" +
-                "try { var f=document.querySelector('.single_buttons form, form[action*=\".php\"]'); var k='samr_gate_'+location.pathname; " +
+                "try { var f=document.querySelector('.single_buttons form, form[action*=\".php\"]:not([action*=\"admin-ajax.php\"]):not(#theme3sk-comment-form):not(#theme3sk_login_user)'); var k='samr_gate_'+location.pathname; " +
                 "if(f && !sessionStorage.getItem(k)){ sessionStorage.setItem(k,'1'); var b=f.querySelector('button[type=submit],input[type=submit]'); if(b&&b.click) b.click(); else f.submit(); return 'GATE'; } } catch(e){}"
         } else ""
         val probeJs = """
@@ -1147,7 +1255,7 @@ class ContentRepository(private val context: Context) {
             mainHandler.post {
                 runCatching {
                     webViewRef?.evaluateJavascript(
-                        "(function(){try{return location.host+'|'+document.title.slice(0,40)+'|f'+document.forms.length+'|if'+document.querySelectorAll('iframe').length}catch(e){return ''}})();"
+                        "(function(){try{return location.host+'|'+document.title.slice(0,40)+'|f'+document.forms.length+'|if'+document.querySelectorAll('iframe').length+'|srv'+(document.querySelector('.server_nth,#iframe_player')?1:0)}catch(e){return ''}})();"
                     ) { raw ->
                         lastSummary.set(runCatching { Json_format.parseToJsonElement(raw ?: "").jsonPrimitive.content }.getOrNull())
                         probed.countDown()
@@ -1157,7 +1265,7 @@ class ContentRepository(private val context: Context) {
             probed.await(1500, TimeUnit.MILLISECONDS)
         }
         done.set(true)
-        pullCookiesFromWebView(listOf(pageUrl, finalUrl.get(), "$base/"))
+        pullCookiesFromWebView(listOf(pageUrl, finalUrl.get(), originOf(pageUrl)?.let { "$it/" }, "$base/"))
         mainHandler.post { runCatching { webViewRef?.stopLoading(); webViewRef?.destroy() } }
         val media = captured.get()
         val html = capturedHtml.get()
